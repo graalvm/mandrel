@@ -559,8 +559,12 @@ jobs:
           fi
           if [[ $TEST_MODULES == "main" ]]
           then
-            # Build main module with constraint memory to ensure we can build apps on smaller machines too
-            export NEW_MAX_HEAP_SIZE=-Dquarkus.native.native-image-xmx=5g
+            # Keep the low-memory check, but give the assertion-enabled builder
+            # more room to generate analysis reports without excessive full GCs (#1056).
+            case ",${QUARKUS_NATIVE_ADDITIONAL_BUILD_ARGS_APPEND}," in
+              *,-J-ea,*|*,-J-esa,*) export NEW_MAX_HEAP_SIZE=-Dquarkus.native.native-image-xmx=6g ;;
+              *) export NEW_MAX_HEAP_SIZE=-Dquarkus.native.native-image-xmx=5g ;;
+            esac
           fi
           # - Remove DB2 modules on ARM runners as the dev services fail to run.
           #   See https://github.com/quarkusio/quarkus/issues/49717
