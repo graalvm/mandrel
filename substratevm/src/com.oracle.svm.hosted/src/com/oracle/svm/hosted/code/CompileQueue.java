@@ -368,6 +368,10 @@ public class CompileQueue {
 
         @Override
         public void run(DebugContext debug) {
+            if (inliningRound == 0) {
+                sciSetup(debug, method);
+                return;
+            }
             doInlineSingleCallsite(debug, method);
         }
 
@@ -469,7 +473,8 @@ public class CompileQueue {
             try (ProgressReporter.ReporterClosable ac = reporter.printInlining()) {
                 // The trivial stage must be run to handle any forced inlining due to annotations
                 inlineTrivialMethods(debug);
-                if (SubstrateOptions.AOTSingleCallsiteInline.getValue()) {
+                // We cannot know whether later layers will call a method, so disable.
+                if (SubstrateOptions.AOTSingleCallsiteInline.getValue() && !ImageLayerBuildingSupport.buildingImageLayer()) {
                     inlineSingleCallsiteMethods(debug);
                 }
             }
@@ -774,6 +779,24 @@ public class CompileQueue {
         } while (inliningProgress);
     }
 
+    // Methods that are compiled regardless of whether they are called should not be single callsite inlined.
+    private void computeSciStaticIneligible() {
+        for (HostedMethod m : universe.getMethods()) {
+            for (MultiMethod v : m.getAllMultiMethods()) {
+                HostedMethod hm = (HostedMethod) v;
+                if (hm.isEntryPoint() || SubstrateCompilationDirectives.singleton().isForcedCompilation(hm) ||
+                        (hm.wrapped.isDirectRootMethod() && hm.wrapped.isSimplyImplementationInvoked())) {
+                    hm.compilationInfo.sciIneligible = true;
+                }
+                if (hm.wrapped.isVirtualRootMethod() && hm.getImplementations() != null && hm.compilationInfo.sciImplsMarked.compareAndSet(false, true)) {
+                    for (HostedMethod impl : hm.getImplementations()) {
+                        impl.compilationInfo.sciIneligible = true;
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Single callsite methods should be able to be inlined without duplicating code area. Single
      * callsite inlining happens after trivial inlining to maximize the amount of trivial inlining
@@ -786,6 +809,8 @@ public class CompileQueue {
      */
     @SuppressWarnings("try")
     protected void inlineSingleCallsiteMethods(DebugContext debug) throws InterruptedException {
+        computeSciStaticIneligible();
+
         inliningRound = 0;
         // First count callsites
         try (Indent ignored = debug.logAndIndent("==== Single Callsite Inlining: counting callsites")) {
@@ -838,7 +863,7 @@ public class CompileQueue {
              * the root and some of its callees are both single callsite methods. In such cases, the
              * root becomes unreachable and we wasted effort inlining its callees.
              */
-            if (root.compilationInfo.callsites.get() != 1) {
+            if (root.compilationInfo.callsites.get() != 1 || root.compilationInfo.sciIneligible) {
                 return true;
             }
         } else {
@@ -987,6 +1012,36 @@ public class CompileQueue {
         }
     }
 
+    // Count callsites and record ineligible callees before doing any inlining.
+    private void sciSetup(DebugContext debug, HostedMethod method) {
+        var graph = method.compilationInfo.createGraph(debug, getCustomizedOptions(method, debug), CompilationIdentifier.INVALID_COMPILATION_ID, true);
+        for (Node n : graph.getNodes()) {
+            if (n instanceof MethodCallTargetNode targetNode) {
+                HostedMethod targetMethod = (HostedMethod) targetNode.targetMethod();
+                if (targetNode.invokeKind().isDirect()) {
+                    targetMethod.compilationInfo.callsites.incrementAndGet();
+                } else if (targetMethod.getImplementations() != null && targetMethod.compilationInfo.sciImplsMarked.compareAndSet(false, true)) {
+                    // All implementations of virtual callees get compiled
+                    for (HostedMethod impl : targetMethod.getImplementations()) {
+                        impl.compilationInfo.sciIneligible = true;
+                    }
+                }
+            } else if (n instanceof ConstantNode c) {
+                // Offsets/pointers to methods force them to later be compiled no matter what
+                HostedMethod referencedMethod = null;
+                if (c.getValue() instanceof SubstrateMethodPointerConstant pointerConstant) {
+                    referencedMethod = (HostedMethod) pointerConstant.pointer().getMethod();
+                } else if (c.getValue() instanceof SubstrateMethodOffsetConstant offsetConstant) {
+                    referencedMethod = (HostedMethod) offsetConstant.offset().getMethod();
+                }
+                if (referencedMethod != null) {
+                    referencedMethod.compilationInfo.sciIneligible = true;
+                }
+            }
+        }
+        method.compilationInfo.sizeLastRound = NodeCostUtil.computeGraphSize(graph);
+    }
+
     @SuppressWarnings("try")
     private void doInlineSingleCallsite(DebugContext debug, HostedMethod method) {
         var providers = runtimeConfig.lookupBackend(method).getProviders();
@@ -1000,14 +1055,13 @@ public class CompileQueue {
                 CanonicalizerPhase.create().apply(graph, providers);
                 unpublishedTrivialMethods.put(method, new UnpublishedTrivialMethods(CompilationGraph.encode(graph), true));
             }
-            if (inliningPlugin.inlinedDuringDecoding || inliningRound == 0) {
+            if (inliningPlugin.inlinedDuringDecoding) {
                 method.compilationInfo.sizeLastRound = NodeCostUtil.computeGraphSize(graph);
                 /*
                  * Add a small +100 buffer to account for canonicalizations changing the final
                  * expected size.
                  */
-                assert !inliningPlugin.inlinedDuringDecoding || method.compilationInfo.sizeLastRound <= FALLBACK_SIZE + 100 : "Single-callsite inlining produced oversized method " + method
-                                .format("%H.%n(%p)") +
+                assert method.compilationInfo.sizeLastRound <= FALLBACK_SIZE + 100 : "Single-callsite inlining produced oversized method " + method.format("%H.%n(%p)") +
                                 ": size=" + method.compilationInfo.sizeLastRound + ", threshold=" + FALLBACK_SIZE;
             }
         } catch (Throwable ex) {
@@ -1036,9 +1090,7 @@ public class CompileQueue {
             return false;
         }
 
-        // During the preliminary single callsite inlining round we must count callsites
-        if (inliningRound == 0) {
-            callee.compilationInfo.callsites.incrementAndGet();
+        if (callee.compilationInfo.sciIneligible) {
             return false;
         }
 
