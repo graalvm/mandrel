@@ -47,11 +47,11 @@ import jdk.jfr.internal.event.EventWriter;
  *
  * The JDK instruments Java JFR event classes in HotSpot when they are registered. For
  * {@code jdk.Container*} events, {@code JVMSupport.shouldInstrument(boolean, String)} only requests
- * instrumentation when the hosted JVM is already running in a container. A native image can be built
- * outside a container and then executed inside one. In that case, the image still initializes the
- * container periodic tasks at run time, but the container event classes keep the original inherited
- * {@code Event.shouldCommit()} and {@code Event.commit()} implementations, so the callbacks become
- * no-ops even though their JFR configuration is enabled.
+ * instrumentation when the hosted JVM is already running in a container. A native image can be
+ * built outside a container and then executed inside one. In that case, the image still initializes
+ * the container periodic tasks at run time, but the container event classes keep the original
+ * inherited {@code Event.shouldCommit()} and {@code Event.commit()} implementations, so the
+ * callbacks become no-ops even though their JFR configuration is enabled.
  *
  * We substitute each JDK container event emitter because {@code JDKEvents} registers a separate
  * periodic callback for every container event type. The substitutions keep the JDK's scheduling,
