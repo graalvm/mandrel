@@ -35,6 +35,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -85,6 +86,7 @@ import jdk.graal.compiler.code.CompilationResult;
 import jdk.graal.compiler.core.GraalCompiler;
 import jdk.graal.compiler.core.common.CompilationIdentifier;
 import jdk.graal.compiler.core.common.CompilationIdentifier.Verbosity;
+import jdk.graal.compiler.debug.Assertions;
 import jdk.graal.compiler.debug.DebugContext;
 import jdk.graal.compiler.debug.DebugContext.Description;
 import jdk.graal.compiler.debug.DebugHandlersFactory;
@@ -164,6 +166,9 @@ public class CompileQueue {
      * "An Optimization-Driven Incremental Inline Substitution Algorithm for Just-in-Time Compilers"
      */
     private static final int FALLBACK_SIZE = 50000;
+
+    // Used by SCI for verification
+    private final Set<HostedMethod> sciInlinedMethods = Assertions.assertionsEnabled() ? ConcurrentHashMap.newKeySet() : null;
 
     protected final HostedUniverse universe;
     private final Boolean deoptimizeAll;
@@ -487,6 +492,9 @@ public class CompileQueue {
             try (ProgressReporter.ReporterClosable ac = reporter.printCompiling()) {
                 compileAll();
                 notifyAfterCompile();
+                if (sciInlinedMethods != null && SubstrateOptions.AOTSingleCallsiteInline.getValue()) {
+                    reportSingleCallsiteDuplicates();
+                }
             }
 
             metricValues.print(universe.getBigBang().getOptions());
@@ -502,6 +510,19 @@ public class CompileQueue {
         if (ImageLayerBuildingSupport.buildingExtensionLayer()) {
             HostedImageLayerBuildingSupport.singleton().getLoader().cleanupAfterCompilation();
         }
+    }
+
+    // Ensure nothing that got SCI'd is also found to be compiled.
+    // The format of the logs is expected by mx sciduplicationtest verification.
+    private void reportSingleCallsiteDuplicates() {
+        List<String> duplicates = new ArrayList<>();
+        for (HostedMethod callee : sciInlinedMethods) {
+            if (compilations.containsKey(callee)) {
+                duplicates.add("SCI-DUP " + callee.format("%H.%n(%p)"));
+            }
+        }
+        duplicates.forEach(System.out::println);
+        System.out.println("SCI verification: inlined=" + sciInlinedMethods.size() + " duplicated=" + duplicates.size());
     }
 
     protected void checkUninterruptibleAnnotations() {
@@ -929,6 +950,9 @@ public class CompileQueue {
         @Override
         public void notifyAfterInline(ResolvedJavaMethod methodToInline) {
             inlinedDuringDecoding = true;
+            if (sciInlinedMethods != null) {
+                sciInlinedMethods.add((HostedMethod) methodToInline);
+            }
         }
     }
 
