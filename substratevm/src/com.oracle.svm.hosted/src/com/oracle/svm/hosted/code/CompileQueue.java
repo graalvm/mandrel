@@ -800,13 +800,13 @@ public class CompileQueue {
         } while (inliningProgress);
     }
 
-    // Methods that are compiled regardless of whether they are called should not be single callsite inlined.
+    // Methods that are compiled regardless of whether they are called should not be SCI'd.
     private void computeSciStaticIneligible() {
         for (HostedMethod m : universe.getMethods()) {
             for (MultiMethod v : m.getAllMultiMethods()) {
                 HostedMethod hm = (HostedMethod) v;
                 if (hm.isEntryPoint() || SubstrateCompilationDirectives.singleton().isForcedCompilation(hm) ||
-                        (hm.wrapped.isDirectRootMethod() && hm.wrapped.isSimplyImplementationInvoked())) {
+                                (hm.wrapped.isDirectRootMethod() && hm.wrapped.isSimplyImplementationInvoked())) {
                     hm.compilationInfo.sciIneligible = true;
                 }
                 if (hm.wrapped.isVirtualRootMethod() && hm.getImplementations() != null && hm.compilationInfo.sciImplsMarked.compareAndSet(false, true)) {
