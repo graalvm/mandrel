@@ -47,13 +47,19 @@ import com.oracle.svm.hosted.code.CompileQueue.ParseHooks;
 import com.oracle.svm.hosted.meta.HostedMethod;
 
 public class CompilationInfo {
-    int sizeLastRound;
-
-    AtomicInteger callsites = new AtomicInteger();
 
     protected final HostedMethod method;
 
     protected final AtomicBoolean inParseQueue = new AtomicBoolean(false);
+
+    final AtomicBoolean sciImplsMarked = new AtomicBoolean(false);
+
+    AtomicInteger callsites = new AtomicInteger();
+
+    int sizeLastRound;
+
+    boolean sciIneligible;
+
     /**
      * No need for this flag to be atomic, because {@link CompileQueue#compilations} is used to
      * ensure each method is compiled only once.

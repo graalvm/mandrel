@@ -211,6 +211,7 @@ GraalTags = Tags([
     'debuginfotest',
     'scismoketest',
     'scifallbacktest',
+    'sciduplicationtest',
     'native_unittests',
     'build',
     'benchmarktest',
@@ -436,6 +437,11 @@ def svm_gate_body(args, tasks):
         if t:
             with native_image_context(IMAGE_ASSERTION_FLAGS) as native_image:
                 scifallbacktest(['--output-path', svmbuild_dir()] + args.extra_image_builder_arguments)
+
+    with Task('image sciduplicationtest', tasks, tags=[GraalTags.sciduplicationtest]) as t:
+        if t:
+            with native_image_context(IMAGE_ASSERTION_FLAGS) as native_image:
+                sciduplicationtest(['--output-path', svmbuild_dir()] + args.extra_image_builder_arguments)
 
     with Task('image debughelpertest', tasks, tags=[GraalTags.debuginfotest]) as t:
         if t:
@@ -1053,7 +1059,7 @@ def _debuginfotest(native_image, path, build_only, with_isolates_only, args):
         mx.run([os.environ.get('GDB_BIN', 'gdb'), '--nx', '-q', '-iex', 'set pagination off', '-ex', 'python "ISOLATES=True"', '-x', testhello_py, hello_binary])
 
 
-def _run_scismoke_binary(binary_path):
+def _run_sci_test_binary(binary_path):
     expected_output = 'PASS' + os.linesep
     actual_output = []
 
@@ -1067,6 +1073,59 @@ def _run_scismoke_binary(binary_path):
     if ''.join(actual_output) != expected_output:
         raise Exception('Unexpected output: ' + str(actual_output) + ' != ' + str([expected_output]))
 
+class _SciVerificationTracker:
+    _HISTOGRAM_HEADER = 'Code Size; Nodes Parsing'
+    _HISTOGRAM_FOOTER = 'Size all methods'
+    _SUMMARY = re.compile(r'^SCI verification: inlined=(\d+) duplicated=(\d+)$')
+    _DUP_PREFIX = 'SCI-DUP '
+
+    def __init__(self):
+        self.in_histogram = False
+        self.duplicates = []
+        self.summary = None
+
+    def process_line(self, line):
+        mx.log(line)
+        line = line.rstrip()
+        if line.startswith(self._HISTOGRAM_HEADER):
+            self.in_histogram = True
+        elif self.in_histogram:
+            if line.startswith(self._HISTOGRAM_FOOTER):
+                self.in_histogram = False
+        elif line.startswith(self._DUP_PREFIX):
+            self.duplicates.append(line[len(self._DUP_PREFIX):])
+        else:
+            m = self._SUMMARY.match(line)
+            if m:
+                self.summary = (int(m.group(1)), int(m.group(2)))
+
+    def check(self):
+        if self.summary is None:
+            raise Exception('No "SCI verification" line found. Ensure hosted assertions (-J-ea) are enabled.')
+        inlined, duplicated = self.summary
+        if inlined == 0:
+            raise Exception('SCI did not inline anything.')
+        if duplicated != 0 or self.duplicates:
+            raise Exception('Methods SCI inlined but also compiled:\n  ' + '\n  '.join(self.duplicates))
+
+def _build_sciduplication_image(native_image, build_args):
+    tracker = _SciVerificationTracker()
+    native_image(build_args, out=tracker.process_line, err=tracker.process_line)
+    return tracker
+
+def _sciduplicationtest(native_image, path, args):
+    sci_flags = svm_experimental_options(['-H:+AOTSingleCallsiteInline'])
+    hello_path = join(path, 'sci_hello')
+    classes_path = join(hello_path, 'classes')
+    mx_util.ensure_dir_exists(classes_path)
+    source_path = join(hello_path, 'HelloWorld.java')
+    with open(source_path, 'w') as f:
+        f.write('public class HelloWorld { public static void main(String[] a) { System.out.println("PASS"); } }\n')
+    mx.run([mx.get_jdk().javac, '-d', classes_path, source_path])
+    hello_binary = join(hello_path, 'hello')
+    hello_tracker = _build_sciduplication_image(native_image, ['-cp', classes_path, 'HelloWorld'] + sci_flags + ['-o', hello_binary] + args)
+    hello_tracker.check()
+    _run_sci_test_binary(hello_binary)
 
 class _ScismokeHistogramTracker:
     _HISTOGRAM_HEADER = 'Code Size; Nodes Parsing'
@@ -1179,7 +1238,7 @@ def _scismoketest(native_image, path, args):
         mx.log(f'native_image {build_args}')
         tracker = _build_scismoke_image(native_image, build_args)
         _assert_scismoke_histogram(tracker, is_sci_enabled, variant_name)
-        _run_scismoke_binary(binary_path)
+        _run_sci_test_binary(binary_path)
 
     build_and_run('sci_on', '-H:+AOTSingleCallsiteInline', True)
     build_and_run('sci_off', '-H:-AOTSingleCallsiteInline', False)
@@ -1888,6 +1947,27 @@ def scifallbacktest(args, config=None):
         lambda native_image, a:
             _scifallbacktest(native_image, output_path, a), unmask(parsed.image_args),
         config=config
+    )
+
+@mx.command(suite_name=suite.name, command_name='sciduplicationtest', usage_msg='[options]')
+def sciduplicationtest(args, config=None):
+    """
+    Verify that single callsite inlining never inlines a method that gets compiled anyway.
+    This builds a hello-world app and relies on the fact that SubstrateVM itself adds roots,
+    vmethods, entry points, etc to the compilation.
+    This needs hosted assertions (enabled by default in native_image_context).
+    With assertions enabled, the builder logs when it compiles a method that was SCI inlined.
+    """
+    parser = ArgumentParser(prog='mx sciduplicationtest')
+    all_args = ['--output-path', '--build-only']
+    masked_args = [_mask(arg, all_args) for arg in args]
+    parser.add_argument(all_args[0], metavar='<output-path>', nargs=1, help='Path of the generated image', default=[svmbuild_dir()])
+    parser.add_argument('image_args', nargs='*', default=[])
+    parsed = parser.parse_args(masked_args)
+    output_path = unmask(parsed.output_path)[0]
+    native_image_context_run(
+        lambda native_image, a:
+            _sciduplicationtest(native_image, output_path, a), unmask(parsed.image_args), config=config
     )
 
 @mx.command(suite_name=suite.name, command_name='debuginfotest', usage_msg='[options]')
